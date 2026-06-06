@@ -74,7 +74,8 @@ app.use('/api/brain',    authenticate, require('./routes/brain').default);
 app.use('/api/signals',  authenticate, require('./routes/signals').default);
 app.use('/api/chat',     authenticate, require('./routes/chat').default);
 app.use('/api/voice',    authenticate, require('./routes/voice').default);    // TTS streaming + voice customization
-app.use('/api/feedback', authenticate, require('./routes/feedback').default); // Session feedback + ratings
+app.use('/api/feedback',   authenticate, require('./routes/feedback').default);   // Session feedback + ratings
+app.use('/api/extension', authenticate, require('./routes/extension').default);  // Chrome extension data bridge
 
 // ── Error Handling ─────────────────────────────────────────────────────────────
 app.use((err: any, req: Request, res: Response, next: NextFunction) => {
