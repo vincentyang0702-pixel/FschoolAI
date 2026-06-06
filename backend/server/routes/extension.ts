@@ -42,7 +42,7 @@ const brainDb = createClient(
 // ─────────────────────────────────────────────────────────────────────────────
 router.post('/sync', asyncHandler(async (req: Request, res: Response) => {
   const user = (req as any).user;
-  if (!user?.id) return res.status(401).json({ error: 'Unauthorized' });
+  if (!user?.userId) return res.status(401).json({ error: 'Unauthorized' });
 
   const { courses, assignments, grades, modules, portal_url } = req.body;
 
@@ -51,7 +51,7 @@ router.post('/sync', asyncHandler(async (req: Request, res: Response) => {
   // Upsert courses
   if (courses && courses.length > 0) {
     const courseRows = courses.map((c: any) => ({
-      user_id: user.id,
+      user_id: user.userId,
       canvas_course_id: c.canvas_course_id || c.id?.toString(),
       name: c.name,
       code: c.code || c.course_code,
@@ -76,13 +76,13 @@ router.post('/sync', asyncHandler(async (req: Request, res: Response) => {
     const { data: courseMap } = await fschoolDb
       .from('courses')
       .select('id, canvas_course_id')
-      .eq('user_id', user.id);
+      .eq('user_id', user.userId);
 
     const idMap: Record<string, number> = {};
     (courseMap || []).forEach((c: any) => { idMap[c.canvas_course_id] = c.id; });
 
     const assignmentRows = assignments.map((a: any) => ({
-      user_id: user.id,
+      user_id: user.userId,
       course_id: idMap[a.canvas_course_id?.toString()] ?? null,
       canvas_assignment_id: a.canvas_assignment_id || a.id?.toString(),
       title: a.title || a.name,
@@ -105,7 +105,7 @@ router.post('/sync', asyncHandler(async (req: Request, res: Response) => {
   // Upsert modules
   if (modules && modules.length > 0) {
     const moduleRows = modules.map((m: any) => ({
-      user_id: user.id,
+      user_id: user.userId,
       canvas_module_id: m.canvas_module_id || m.id?.toString(),
       name: m.name,
       position: m.position ?? null,
@@ -124,7 +124,7 @@ router.post('/sync', asyncHandler(async (req: Request, res: Response) => {
   await fschoolDb
     .from('users')
     .update({ last_active_date: new Date().toISOString().split('T')[0] })
-    .eq('id', user.id);
+    .eq('id', user.userId);
 
   return res.json({ success: true, results });
 }));
@@ -136,7 +136,7 @@ router.post('/sync', asyncHandler(async (req: Request, res: Response) => {
 // ─────────────────────────────────────────────────────────────────────────────
 router.post('/content', asyncHandler(async (req: Request, res: Response) => {
   const user = (req as any).user;
-  if (!user?.id) return res.status(401).json({ error: 'Unauthorized' });
+  if (!user?.userId) return res.status(401).json({ error: 'Unauthorized' });
 
   const { canvas_course_id, content_type, title, body, url, captured_at } = req.body;
 
@@ -148,7 +148,7 @@ router.post('/content', asyncHandler(async (req: Request, res: Response) => {
   const { data: course } = await fschoolDb
     .from('courses')
     .select('id')
-    .eq('user_id', user.id)
+    .eq('user_id', user.userId)
     .eq('canvas_course_id', canvas_course_id.toString())
     .single();
 
@@ -160,7 +160,7 @@ router.post('/content', asyncHandler(async (req: Request, res: Response) => {
   const { error } = await fschoolDb
     .from('canvas_data')
     .upsert({
-      user_id: user.id,
+      user_id: user.userId,
       course_id: course.id,
       data_type: content_type, // 'syllabus' | 'lecture_notes' | 'page' | 'announcement'
       title: title ?? url ?? 'Untitled',
@@ -182,7 +182,7 @@ router.post('/content', asyncHandler(async (req: Request, res: Response) => {
 // ─────────────────────────────────────────────────────────────────────────────
 router.post('/signal', asyncHandler(async (req: Request, res: Response) => {
   const user = (req as any).user;
-  if (!user?.id) return res.status(401).json({ error: 'Unauthorized' });
+  if (!user?.userId) return res.status(401).json({ error: 'Unauthorized' });
 
   const { signal_type, subtype, value, value_text, value_json, source, metadata, occurred_at } = req.body;
 
@@ -194,7 +194,7 @@ router.post('/signal', asyncHandler(async (req: Request, res: Response) => {
   const { data: userData } = await fschoolDb
     .from('users')
     .select('brain_person_id')
-    .eq('id', user.id)
+    .eq('id', user.userId)
     .single();
 
   if (!userData?.brain_person_id) {
@@ -215,7 +215,7 @@ router.post('/signal', asyncHandler(async (req: Request, res: Response) => {
     confidence: metadata?.confidence ?? 0.8,
     metadata: {
       ...metadata,
-      fschool_user_id: user.id,
+      fschool_user_id: user.userId,
       captured_via: 'chrome_extension',
     },
     occurred_at: occurred_at ?? new Date().toISOString(),
@@ -230,16 +230,16 @@ router.post('/signal', asyncHandler(async (req: Request, res: Response) => {
 // ─────────────────────────────────────────────────────────────────────────────
 router.get('/status', asyncHandler(async (req: Request, res: Response) => {
   const user = (req as any).user;
-  if (!user?.id) return res.status(401).json({ error: 'Unauthorized' });
+  if (!user?.userId) return res.status(401).json({ error: 'Unauthorized' });
 
   const [{ data: userData }, { count: courseCount }, { count: assignmentCount }] = await Promise.all([
-    fschoolDb.from('users').select('last_active_date, canvas_synced_at, brain_person_id').eq('id', user.id).single(),
-    fschoolDb.from('courses').select('*', { count: 'exact', head: true }).eq('user_id', user.id),
-    fschoolDb.from('assignments').select('*', { count: 'exact', head: true }).eq('user_id', user.id),
+    fschoolDb.from('users').select('last_active_date, canvas_synced_at, brain_person_id').eq('id', user.userId).single(),
+    fschoolDb.from('courses').select('*', { count: 'exact', head: true }).eq('user_id', user.userId),
+    fschoolDb.from('assignments').select('*', { count: 'exact', head: true }).eq('user_id', user.userId),
   ]);
 
   return res.json({
-    user_id: user.id,
+    user_id: user.userId,
     brain_connected: !!userData?.brain_person_id,
     last_active: userData?.last_active_date,
     canvas_synced_at: userData?.canvas_synced_at,
