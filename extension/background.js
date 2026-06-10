@@ -3,11 +3,16 @@
 // then writes structured results to Supabase.
 // Files never touch the user's disk — Supabase writes happen in memory.
 
+// Shared with the popup: lmsApiSync() + extractPageContent(), injected into pages.
+importScripts("shared-sync.js");
+
 const SUPABASE_URL  = "https://wqgxpouhbwhwpzudrptp.supabase.co";
 const SUPABASE_ANON = "sb_publishable_e-3KMudaL-iXf5GGsuiQaA_VW21ZZFA";
 
-// Use public schema so extension data is visible in the main app.
-const SB_PROFILE = { "Accept-Profile": "public", "Content-Profile": "public" };
+// Write to the isolated `neuroagi` schema — the SAME schema the app reads from
+// (src/supabase.js + every api/* route set schema = 'neuroagi'). Both sides MUST
+// match or synced data is invisible to the app. NOT public.* — that's Vincent's.
+const SB_PROFILE = { "Accept-Profile": "neuroagi", "Content-Profile": "neuroagi" };
 
 // ── Claude extraction via Vercel proxy ────────────────────────────────────────
 // We route through our own API to keep ANTHROPIC_API_KEY server-side.
@@ -206,6 +211,7 @@ async function ingestApiData(userId, data) {
   const now = new Date().toISOString();
   const courses     = data.courses     || [];
   const assignments = data.assignments || [];
+  const files       = data.files       || [];
 
   // 1. Bulk-upsert courses, keyed by the real LMS course id.
   if (courses.length) {
@@ -231,29 +237,152 @@ async function ingestApiData(userId, data) {
     (await res.json()).forEach(r => { refToId[String(r.canvas_course_id)] = r.id; });
   } catch { /* leave empty */ }
 
-  // 3. Bulk-upsert assignments.
+  // 3. Bulk-upsert assignments. Dedupe by canvas_assignment_id first: PostgREST
+  //    rejects a batch that tries to upsert the same conflict key twice
+  //    ("ON CONFLICT DO UPDATE cannot affect row a second time", 21000).
   if (assignments.length) {
-    await sbUpsert("assignments", assignments.map(a => ({
-      user_id:              userId,
-      course_id:            refToId[String(a.course_ref)] ?? null,
-      canvas_assignment_id: String(a.id),
-      title:                a.title || "Assignment",
-      due_at:               a.due_at || null,
-      points_possible:      a.points_possible ?? null,
-      score:                a.score ?? null,
-      submitted_at:         a.submitted_at || null,
-      missing:              Boolean(a.missing),
-      source:               "extension",
-      updated_at:           now,
-    })), "user_id,canvas_assignment_id");
+    const rowByKey = new Map();
+    for (const a of assignments) {
+      rowByKey.set(String(a.id), {
+        user_id:              userId,
+        course_id:            refToId[String(a.course_ref)] ?? null,
+        canvas_assignment_id: String(a.id),
+        title:                a.title || "Assignment",
+        description:          a.description ?? null,   // instructions (stripped HTML) for the tutor
+        due_at:               a.due_at || null,
+        points_possible:      a.points_possible ?? null,
+        score:                a.score ?? null,
+        weight:               a.weight ?? null,
+        weight_achieved:      a.weight_achieved ?? null,
+        submitted_at:         a.submitted_at || null,
+        missing:              Boolean(a.missing),
+        source:               "extension",
+        updated_at:           now,
+      });
+    }
+    await sbUpsert("assignments", [...rowByKey.values()], "user_id,canvas_assignment_id");
+  }
+
+  // 4. Prune stale assignments: rows in these same courses from an earlier sync
+  //    (older updated_at) that we did NOT just write — clears leftovers from
+  //    removed/renamed items or older id schemes, preventing duplicate buildup.
+  const syncedCourseIds = [...new Set(Object.values(refToId))];
+  if (syncedCourseIds.length) {
+    try {
+      await fetch(
+        `${SUPABASE_URL}/rest/v1/assignments?user_id=eq.${userId}&source=eq.extension` +
+        `&course_id=in.(${syncedCourseIds.join(",")})&updated_at=lt.${now}`,
+        { method: "DELETE", headers: { apikey: SUPABASE_ANON, Authorization: `Bearer ${SUPABASE_ANON}`, ...SB_PROFILE } }
+      );
+    } catch (e) { console.warn("[NeuroAgi] assignment prune failed:", e.message); }
+  }
+
+  // 5. Files index. Tag each file to its course UUID and (Canvas submissions) its
+  //    assignment UUID, then upsert + prune stale rows exactly like assignments.
+  if (files.length) {
+    const assignRefToId = {};
+    try {
+      const res = await fetch(
+        `${SUPABASE_URL}/rest/v1/assignments?user_id=eq.${userId}&select=id,canvas_assignment_id`,
+        { headers: { apikey: SUPABASE_ANON, Authorization: `Bearer ${SUPABASE_ANON}`, ...SB_PROFILE } }
+      );
+      (await res.json()).forEach(r => { assignRefToId[String(r.canvas_assignment_id)] = r.id; });
+    } catch { /* leave empty */ }
+
+    const fileByKey = new Map();   // dedupe by lms_file_id (PostgREST rejects dup conflict keys)
+    for (const f of files) {
+      if (!f.id) continue;
+      fileByKey.set(String(f.id), {
+        user_id:       userId,
+        course_id:     refToId[String(f.course_ref)] ?? null,
+        assignment_id: f.assignment_ref != null ? (assignRefToId[String(f.assignment_ref)] ?? null) : null,
+        lms_file_id:   String(f.id),
+        name:          f.name || "file",
+        file_type:     f.file_type || null,
+        size_bytes:    f.size_bytes ?? null,
+        source_url:    f.source_url || null,
+        folder:        f.folder || null,
+        status:        f.status || null,
+        // content_text intentionally left unset — phase 2 extraction fills it.
+        source:        "extension",
+        updated_at:    now,
+      });
+    }
+    await sbUpsert("files", [...fileByKey.values()], "user_id,lms_file_id");
+
+    const syncedCourseIds = [...new Set(Object.values(refToId))];
+    if (syncedCourseIds.length) {
+      try {
+        await fetch(
+          `${SUPABASE_URL}/rest/v1/files?user_id=eq.${userId}&source=eq.extension` +
+          `&course_id=in.(${syncedCourseIds.join(",")})&updated_at=lt.${now}`,
+          { method: "DELETE", headers: { apikey: SUPABASE_ANON, Authorization: `Bearer ${SUPABASE_ANON}`, ...SB_PROFILE } }
+        );
+      } catch (e) { console.warn("[NeuroAgi] file prune failed:", e.message); }
+    }
   }
 
   return {
     courses:     courses.length,
     assignments: assignments.length,
+    files:       files.length,
     grades:      courses.filter(c => c.current_score != null).length
                  + assignments.filter(a => a.score != null).length,
   };
+}
+
+// ── File content extraction (phase 2 / layer b) ───────────────────────────────
+// For each synced file we fetch its bytes through the student's LMS session (only
+// the extension can — the urls are cookie-gated), send them to /api/extract
+// (PDF/text → plain text), and store the result in files.content_text so the
+// tutor can READ the file, not just link it. Bounded + skips already-extracted.
+// NOTE: points at the same Vercel base as the Claude proxy — /api/extract must be
+// DEPLOYED there. For local testing, set EXTRACT_URL to http://localhost:5173/api/extract.
+const EXTRACT_URL = "https://neuro-agi-topaz.vercel.app/api/extract";
+const MAX_EXTRACT_PER_SYNC = 10;
+const MAX_FILE_BYTES = 6_000_000;
+
+function abToBase64(buf) {
+  const bytes = new Uint8Array(buf);
+  let bin = "";
+  const CH = 0x8000;
+  for (let i = 0; i < bytes.length; i += CH) bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
+  return btoa(bin);
+}
+
+async function extractFileContents(userId, files) {
+  const targets = (files || []).filter(f => f.source_url && f.id).slice(0, MAX_EXTRACT_PER_SYNC);
+  for (const f of targets) {
+    try {
+      const key = encodeURIComponent(String(f.id));
+      // Skip files we've already extracted (content_text already set).
+      const chk = await fetch(
+        `${SUPABASE_URL}/rest/v1/files?user_id=eq.${userId}&lms_file_id=eq.${key}&content_text=not.is.null&select=id`,
+        { headers: { apikey: SUPABASE_ANON, Authorization: `Bearer ${SUPABASE_ANON}`, ...SB_PROFILE } }
+      );
+      if ((await chk.json())?.length) continue;
+
+      // Fetch the file via the student's session (cookies).
+      const resp = await fetch(f.source_url, { credentials: "include" });
+      if (!resp.ok) continue;
+      const buf = await resp.arrayBuffer();
+      if (buf.byteLength > MAX_FILE_BYTES) continue;
+
+      const ex = await fetch(EXTRACT_URL, {
+        method:  "POST",
+        headers: { "Content-Type": "application/json" },
+        body:    JSON.stringify({ base64: abToBase64(buf), file_type: f.file_type, name: f.name }),
+      }).then(r => (r.ok ? r.json() : null)).catch(() => null);
+
+      if (ex?.text) {
+        await fetch(`${SUPABASE_URL}/rest/v1/files?user_id=eq.${userId}&lms_file_id=eq.${key}`, {
+          method:  "PATCH",
+          headers: { apikey: SUPABASE_ANON, Authorization: `Bearer ${SUPABASE_ANON}`, "Content-Type": "application/json", Prefer: "return=minimal", ...SB_PROFILE },
+          body:    JSON.stringify({ content_text: ex.text }),
+        });
+      }
+    } catch { /* skip this file */ }
+  }
 }
 
 async function extract(userId, pageContent, stepHint) {
@@ -268,15 +397,8 @@ ${text}
 
 ${tables ? `Tables found:\n${tables}` : ""}`;
 
-  // DIAGNOSTIC — show exactly what text we captured from the page
-  console.log("[NeuroAgi] Captured text length:", text?.length ?? 0);
-  console.log("[NeuroAgi] Captured text preview:", (text ?? "").slice(0, 600));
-  console.log("[NeuroAgi] Tables captured:", tables?.slice(0, 300));
-  console.log("[NeuroAgi] Course IDs found:", pageContent.courseIds);
-
   // Call Claude to parse
   const raw = await callClaude(EXTRACT_SYSTEM, userContent);
-  console.log("[NeuroAgi] Claude raw response:", raw);
 
   // Parse JSON from Claude response — robustly extract the JSON object
   let parsed;
@@ -324,7 +446,7 @@ ${tables ? `Tables found:\n${tables}` : ""}`;
 
 async function getCurrentStats(userId) {
   // Count rows in the structured tables (HEAD request returns Content-Range count)
-  const stats = { courses: "—", assignments: "—", grades: "—" };
+  const stats = { courses: "—", assignments: "—", grades: "—", files: "—" };
   try {
     const headers = {
       "apikey": SUPABASE_ANON,
@@ -342,6 +464,7 @@ async function getCurrentStats(userId) {
     stats.courses     = await countFrom(`courses?user_id=eq.${userId}&source=eq.extension&select=id`);
     stats.assignments = await countFrom(`assignments?user_id=eq.${userId}&source=eq.extension&select=id`);
     stats.grades      = await countFrom(`assignments?user_id=eq.${userId}&source=eq.extension&score=not.is.null&select=id`);
+    stats.files       = await countFrom(`files?user_id=eq.${userId}&source=eq.extension&select=id`);
   } catch { /* leave dashes */ }
   return stats;
 }
@@ -565,12 +688,101 @@ function extractPageContentFn() {
   return { text, tables: tables.slice(0, 5).join("\n\n"), url: location.href, title: document.title, links: links.slice(0, 200) };
 }
 
+// ── Auto-sync (content script trigger) ────────────────────────────────────────
+// Same API-first → scrape-fallback flow as the popup button, but driven by the
+// content script as the student browses. Because it runs the SAME lmsApiSync, it
+// writes the SAME real course ids the popup does — so the upsert merges instead of
+// creating duplicate rows. Scrape only runs when no LMS API is available.
+async function autoSync(userId, tabId) {
+  // Try the LMS API in the page's MAIN world (reads window.ENV / M.cfg / D2L token).
+  let api = null;
+  try {
+    const [inj] = await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", func: lmsApiSync });
+    api = inj?.result ?? null;
+  } catch { /* injection blocked → fall through to scrape */ }
+
+  if (api?.lms && (api.courses?.length || api.assignments?.length)) {
+    await ingestApiData(userId, api);
+    extractFileContents(userId, api.files).catch(() => {});  // background: fill content_text
+    const stats = await getCurrentStats(userId);
+    const caps = [{ step: "courses", auto: true, timestamp: Date.now() }];
+    if (api.assignments?.length) caps.push({ step: "assignments", auto: true, timestamp: Date.now() });
+    if (api.files?.length) caps.push({ step: "files", auto: true, timestamp: Date.now() });
+    if ((api.courses || []).some(c => c.current_score != null)) caps.push({ step: "grades", auto: true, timestamp: Date.now() });
+    await chrome.storage.local.set({ neuroagi_captures: caps, neuroagi_stats: stats });
+    return { ok: true, via: api.lms };
+  }
+
+  // Fallback: scrape the current page + Claude (unsupported portals only).
+  try {
+    const [{ result: pageContent }] = await chrome.scripting.executeScript({ target: { tabId }, func: extractPageContent });
+    if (pageContent?.text) {
+      const { neuroagi_captures = [] } = await chrome.storage.local.get("neuroagi_captures");
+      const steps = ["courses", "assignments", "grades"];
+      const stepHint = steps[Math.min(neuroagi_captures.length, steps.length - 1)];
+      const result = await extract(userId, pageContent, stepHint);
+      if (result.ok) {
+        const updated = [...neuroagi_captures, { step: stepHint, auto: true, timestamp: Date.now() }];
+        await chrome.storage.local.set({ neuroagi_captures: updated, neuroagi_stats: result.stats });
+      }
+      return { ok: true, via: "scrape" };
+    }
+  } catch { /* nothing usable on this page */ }
+  return { ok: false };
+}
+
+// ── Always-on background sync (Option C) ──────────────────────────────────────
+// A chrome.alarms timer wakes the service worker on a schedule so data syncs even
+// when the student isn't reloading a portal page. The LMS API calls need a
+// logged-in portal tab's session, so the alarm finds one and runs the SAME
+// autoSync the content script uses — files included. If no portal tab is open it
+// quietly waits for the next tick (nothing to sync against).
+const SYNC_ALARM      = "neuroagi_periodic_sync";
+const SYNC_PERIOD_MIN = 30;
+const PORTAL_RE = [
+  /\/d2l\//i,
+  /instructure\.com/i,
+  /\/course\/view\.php|\/my\/.*moodle|\/moodle\//i,
+  /blackboard\.com|\/ultra\/|\/webapps\/blackboard/i,
+];
+const looksLikePortal = (url) => !!url && PORTAL_RE.some(re => re.test(url));
+
+function ensureSyncAlarm() {
+  chrome.alarms.get(SYNC_ALARM, (a) => {
+    if (!a) chrome.alarms.create(SYNC_ALARM, { periodInMinutes: SYNC_PERIOD_MIN });
+  });
+}
+chrome.runtime.onInstalled.addListener(ensureSyncAlarm);
+chrome.runtime.onStartup.addListener(ensureSyncAlarm);
+
+chrome.alarms.onAlarm.addListener(async (alarm) => {
+  if (alarm.name !== SYNC_ALARM) return;
+  const { neuroagi_user } = await chrome.storage.local.get("neuroagi_user");
+  if (!neuroagi_user?.id) return;                       // not logged in
+  const tabs = await chrome.tabs.query({});
+  const portalTab = tabs.find(t => looksLikePortal(t.url));
+  if (!portalTab) return;                               // no session context right now
+  try {
+    await autoSync(neuroagi_user.id, portalTab.id);
+    await chrome.storage.local.set({ neuroagi_last_autosync: Date.now() });
+  } catch (e) { console.warn("[NeuroAgi] periodic sync failed:", e.message); }
+});
+
 // ── Message listener ──────────────────────────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "NEUROAGI_EXTRACT") {
     extract(msg.userId, msg.pageContent, msg.stepHint)
       .then(result => sendResponse(result))
       .catch(err   => sendResponse({ ok: false, error: err.message }));
+    return true;
+  }
+
+  if (msg.type === "NEUROAGI_AUTO_SYNC") {
+    const tabId = _sender.tab?.id;
+    if (!tabId) { sendResponse({ ok: false, error: "no tab" }); return true; }
+    autoSync(msg.userId, tabId)
+      .then(r => sendResponse(r))
+      .catch(err => sendResponse({ ok: false, error: err.message }));
     return true;
   }
 
@@ -584,6 +796,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === "NEUROAGI_API_INGEST") {
     (async () => {
       const counts = await ingestApiData(msg.userId, msg.data);
+      extractFileContents(msg.userId, msg.data.files).catch(() => {});  // background: fill content_text
       const stats  = await getCurrentStats(msg.userId);
       return { ok: true, counts, stats };
     })().then(sendResponse).catch(err => sendResponse({ ok: false, error: err.message }));
